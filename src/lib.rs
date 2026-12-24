@@ -5,6 +5,7 @@
 
 mod change;
 mod content;
+mod diff;
 mod error;
 mod history;
 mod id;
@@ -23,6 +24,9 @@ mod write;
 
 pub use change::ChangeKind;
 pub use content::{Content, ContentLimits, ContentPair};
+pub use diff::{
+    CommitDiff, ContainingRefs, DiffBody, DiffLimits, DiffLine, FileDiff, Hunk, LineKind,
+};
 pub use error::{GitError, GitErrorKind};
 pub use history::{
     CommitSummary, FileChange, LimitedPatch, LogOptions, Patch, PatchOptions, Signature,
