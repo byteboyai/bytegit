@@ -116,6 +116,21 @@ pub(crate) fn system_time(secs: i64) -> SystemTime {
     }
 }
 
+fn summary_of(commit: &git2::Commit<'_>) -> CommitSummary {
+    let author = commit.author();
+    CommitSummary {
+        id: CommitId::from_oid(commit.id()),
+        parents: commit.parent_ids().map(CommitId::from_oid).collect(),
+        author: Signature {
+            name: author.name().ok().map(str::to_string),
+            email: author.email().ok().map(str::to_string),
+        },
+        time: system_time(commit.time().seconds()),
+        summary: commit.summary().ok().flatten().unwrap_or("").to_string(),
+        message: commit.message().ok().unwrap_or("").to_string(),
+    }
+}
+
 pub(crate) fn path_of(delta: &git2::DiffDelta<'_>) -> Option<PathBuf> {
     delta
         .new_file()
@@ -173,19 +188,33 @@ impl Repo {
                     continue;
                 }
             }
-            let author = commit.author();
-            out.push(CommitSummary {
-                id: CommitId::from_oid(commit.id()),
-                parents: commit.parent_ids().map(CommitId::from_oid).collect(),
-                author: Signature {
-                    name: author.name().ok().map(str::to_string),
-                    email: author.email().ok().map(str::to_string),
-                },
-                time: system_time(commit.time().seconds()),
-                summary: commit.summary().ok().flatten().unwrap_or("").to_string(),
-                message: commit.message().ok().unwrap_or("").to_string(),
-            });
+            out.push(summary_of(&commit));
         }
+        Ok(out)
+    }
+
+    /// 全部本地分支(含 HEAD)上作者时间不早于 `since` 的非合并提交,去重、按作者时间
+    /// 倒序,至多 `max_count` 条。返回里的 `time` 与 `log` 一致,是提交者时间。没有任何提交返回 `GitErrorKind::NoCommits`。
+    ///
+    /// 会走完整个历史:rebase 之后作者时间不随历史单调,遇到过旧的提交不能提前停。
+    pub fn log_local_branches(
+        &self,
+        since: SystemTime,
+        max_count: usize,
+    ) -> Result<Vec<CommitSummary>, GitError> {
+        let repo = self.raw();
+        let mut revwalk = self.head_walk(git2::Sort::TIME)?;
+        revwalk.push_glob("refs/heads/*")?;
+        let mut out = Vec::new();
+        for oid in revwalk {
+            let commit = repo.find_commit(oid?)?;
+            if commit.parent_count() <= 1 && system_time(commit.author().when().seconds()) >= since
+            {
+                out.push(summary_of(&commit));
+            }
+        }
+        out.sort_by_key(|commit| std::cmp::Reverse(commit.time));
+        out.truncate(max_count);
         Ok(out)
     }
 
@@ -501,6 +530,61 @@ mod tests {
         let got = ids(&for_b);
         assert_eq!(got.len(), 2);
         assert!(got.contains(&merge) && got.contains(&on_other));
+    }
+
+    const DAY: i64 = 86_400;
+
+    fn since(secs: i64) -> SystemTime {
+        system_time(secs)
+    }
+
+    #[test]
+    fn includes_commits_only_on_other_branches_and_lists_shared_history_once() {
+        let t = TempRepo::new();
+        let base = t.commit_file_at("a.txt", "a\n", "base", DAY);
+        t.branch("other").checkout("other");
+        let on_other = t.commit_file_at("b.txt", "b\n", "on other", 3 * DAY);
+        t.checkout("main");
+        let on_main = t.commit_file_at("c.txt", "c\n", "on main", 2 * DAY);
+
+        let log = t.open().log_local_branches(since(0), 10).unwrap();
+        assert_eq!(ids(&log), vec![on_other, on_main, base]);
+    }
+
+    #[test]
+    fn local_branch_log_skips_merge_commits() {
+        let t = TempRepo::new();
+        t.commit_file("a.txt", "a\n", "base");
+        t.branch("other").checkout("other");
+        t.commit_file("b.txt", "b\n", "other adds b");
+        t.checkout("main");
+        t.commit_file("c.txt", "c\n", "main adds c");
+        let merge = t.merge_commit("other", "merge other");
+
+        let log = t.open().log_local_branches(since(0), 10).unwrap();
+        assert_eq!(log.len(), 3);
+        assert!(!ids(&log).contains(&merge));
+    }
+
+    /// rebase 之后时间不一定随历史单调:遇到一条过旧的不能就此停下。
+    #[test]
+    fn local_branch_log_filters_by_since_without_stopping_at_an_old_commit() {
+        let t = TempRepo::new();
+        let newer_parent = t.commit_file_at("a.txt", "a\n", "newer parent", 5 * DAY);
+        t.commit_file_at("b.txt", "b\n", "old child", DAY);
+        let tip = t.commit_file_at("c.txt", "c\n", "tip", 6 * DAY);
+
+        let log = t.open().log_local_branches(since(2 * DAY), 10).unwrap();
+        assert_eq!(ids(&log), vec![tip, newer_parent]);
+        let capped = t.open().log_local_branches(since(2 * DAY), 1).unwrap();
+        assert_eq!(ids(&capped), vec![tip]);
+    }
+
+    #[test]
+    fn local_branch_log_of_an_empty_repo_reports_no_commits() {
+        let t = TempRepo::new();
+        let err = t.open().log_local_branches(since(0), 10).unwrap_err();
+        assert_eq!(err.kind(), GitErrorKind::NoCommits);
     }
 
     #[test]
