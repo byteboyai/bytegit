@@ -1596,6 +1596,10 @@ mod tests {
         assert_eq!(err.kind(), GitErrorKind::NotARepo);
     }
 
+    /// macOS 上每次挂、卸监听都要重启事件流(实测约 450ms),整体重扫又会把控制目录
+    /// 逐个重挂,几秒才投递是正常的。这里只验证"最终收得到",给足时间。
+    const REBIND_TIMEOUT: Duration = Duration::from_secs(20);
+
     #[test]
     fn linked_worktree_shared_configuration_survives_directory_recreation() {
         if !fs_events_supported() {
@@ -1623,25 +1627,25 @@ mod tests {
         let (handle, rx, _) = start(&identity);
         assert!(handle.degraded().is_empty(), "{:?}", handle.degraded());
         std::fs::write(&exclude, "generated/\n").unwrap();
-        recv_until(&rx, Duration::from_secs(5), |c| {
+        recv_until(&rx, REBIND_TIMEOUT, |c| {
             c.kinds.contains(WorkspaceChangeKind::CONFIG) && c.paths.contains(&exclude)
         })
         .expect("shared exclude changes must be observed");
         std::fs::write(&alternates, "").unwrap();
-        recv_until(&rx, Duration::from_secs(5), |c| {
+        recv_until(&rx, REBIND_TIMEOUT, |c| {
             c.kinds.contains(WorkspaceChangeKind::HISTORY_BOUNDARY) && c.paths.contains(&alternates)
         })
         .expect("shared alternates changes must be observed");
         std::fs::remove_dir_all(&info).unwrap();
-        recv_until(&rx, Duration::from_secs(5), |c| {
+        recv_until(&rx, REBIND_TIMEOUT, |c| {
             c.is_full_rescan() && c.degraded.iter().any(|d| d.path.as_ref() == Some(&info))
         })
         .expect("removed shared directory must report degraded state");
         std::fs::create_dir(&info).unwrap();
-        recv_until(&rx, Duration::from_secs(5), |c| c.is_full_rescan())
+        recv_until(&rx, REBIND_TIMEOUT, |c| c.is_full_rescan())
             .expect("recreated directory must reattach and request catch-up");
         std::fs::write(&exclude, "fresh/\n").unwrap();
-        recv_until(&rx, Duration::from_secs(5), |c| {
+        recv_until(&rx, REBIND_TIMEOUT, |c| {
             c.kinds.contains(WorkspaceChangeKind::CONFIG) && c.paths.contains(&exclude)
         })
         .expect("changes after directory recreation must be observed");
