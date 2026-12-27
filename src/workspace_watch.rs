@@ -342,16 +342,32 @@ impl TargetMonitor {
         let mut raw = RawChange::default();
         let removed: Vec<_> = self.watched.difference(&desired).cloned().collect();
         self.failures.retain(|path, _| desired.contains(path));
-        let pending: Vec<_> = targets
+        // 不存在的目录挂不上,不能为它去动事件流;原本挂着的只需卸一次。
+        let (present, missing): (Vec<_>, Vec<_>) =
+            targets.into_iter().partition(|t| t.path.is_dir());
+        let mut stale = Vec::new();
+        for target in missing {
+            if self.watched.remove(&target.path) {
+                stale.push(target.path.clone());
+            }
+            let message = notify::Error::path_not_found()
+                .add_path(target.path.clone())
+                .to_string();
+            record_failure(&mut self.failures, &mut raw, target.path, message);
+        }
+        let pending: Vec<_> = present
             .into_iter()
-            .filter(|t| force || !self.watched.contains(&t.path) || !t.path.is_dir())
+            .filter(|t| force || !self.watched.contains(&t.path))
             .collect();
-        if removed.is_empty() && pending.is_empty() {
+        if removed.is_empty() && stale.is_empty() && pending.is_empty() {
             return raw;
         }
         // macOS 上每次 `watch`/`unwatch` 都停掉再重开事件流(实测约 450ms,期间的事件丢失),
         // 所以本轮的增删攒成一批,只重开一次。
         let mut batch = self.watcher.paths_mut();
+        for path in stale {
+            let _ = batch.remove(&path);
+        }
         for path in removed {
             let _ = batch.remove(&path);
             self.watched.remove(&path);
@@ -374,14 +390,7 @@ impl TargetMonitor {
                 Err(error) => {
                     self.watched.remove(&target.path);
                     let message = error.to_string();
-                    if self.failures.get(&target.path) != Some(&message) {
-                        self.failures.insert(target.path.clone(), message.clone());
-                        raw.kinds.insert(WorkspaceChangeKind::FULL_RESCAN);
-                        raw.degraded.push(WatchDegraded {
-                            path: Some(target.path),
-                            message,
-                        });
-                    }
+                    record_failure(&mut self.failures, &mut raw, target.path, message);
                 }
             }
         }
@@ -394,6 +403,24 @@ impl TargetMonitor {
         }
         raw
     }
+}
+
+/// 同一目录同一错误只上报一次;上报时要求调用方整体补扫。
+fn record_failure(
+    failures: &mut BTreeMap<PathBuf, String>,
+    raw: &mut RawChange,
+    path: PathBuf,
+    message: String,
+) {
+    if failures.get(&path) == Some(&message) {
+        return;
+    }
+    failures.insert(path.clone(), message.clone());
+    raw.kinds.insert(WorkspaceChangeKind::FULL_RESCAN);
+    raw.degraded.push(WatchDegraded {
+        path: Some(path),
+        message,
+    });
 }
 
 fn worker_loop(
@@ -1725,6 +1752,73 @@ mod tests {
         let rebinding = started.elapsed();
         assert!(raw.is_empty(), "{raw:?}");
         assert!(rebinding < ONE_RESTART, "forced rebind took {rebinding:?}");
+    }
+
+    /// 目录缺失时的定期重试不能去动事件流:macOS 上每动一次约 450ms,空档里丢事件。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retrying_a_missing_directory_leaves_the_stream_alone() {
+        if !fs_events_supported() {
+            eprintln!("SKIP: filesystem notifications unavailable");
+            return;
+        }
+        const NO_RESTART: Duration = Duration::from_millis(200);
+        let main = TempRepo::new();
+        main.commit_file("a.txt", "one\n", "init");
+        let temp = tempfile::tempdir().unwrap();
+        let wt = temp.path().join("wt");
+        let result = Command::new("git")
+            .args(["worktree", "add", "--detach"])
+            .arg(&wt)
+            .current_dir(main.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let identity = crate::Repo::discover_workdir(&wt)
+            .unwrap()
+            .identity()
+            .unwrap();
+        let classifier = Classifier::new(&identity).unwrap();
+        let info = classifier.common_dir.join("info");
+        std::fs::remove_dir_all(&info).unwrap();
+        let mut monitor = TargetMonitor {
+            watcher: notify::recommended_watcher(|_: notify::Result<notify::Event>| {}).unwrap(),
+            classifier,
+            watched: BTreeSet::new(),
+            failures: BTreeMap::new(),
+        };
+        let workdir = monitor.classifier.workdir.clone();
+        monitor
+            .watcher
+            .watch(&workdir, notify::RecursiveMode::Recursive)
+            .unwrap();
+        let reports_info = |raw: &RawChange| {
+            raw.degraded
+                .iter()
+                .any(|d| d.path.as_deref() == Some(info.as_path()))
+        };
+        let retry_is_quiet = |monitor: &mut TargetMonitor| {
+            let started = Instant::now();
+            let raw = monitor.refresh(false);
+            let took = started.elapsed();
+            assert!(raw.is_empty(), "{raw:?}");
+            assert!(took < NO_RESTART, "retry took {took:?}");
+        };
+
+        let first = monitor.refresh(false);
+        assert!(reports_info(&first), "{first:?}");
+        retry_is_quiet(&mut monitor);
+
+        std::fs::create_dir(&info).unwrap();
+        let back = monitor.refresh(false);
+        assert!(back.kinds.contains(WorkspaceChangeKind::FULL_RESCAN));
+        assert!(monitor.watched.contains(&info));
+
+        std::fs::remove_dir(&info).unwrap();
+        let gone = monitor.refresh(false);
+        assert!(reports_info(&gone), "{gone:?}");
+        assert!(!monitor.watched.contains(&info));
+        retry_is_quiet(&mut monitor);
     }
 
     fn init_repo(path: &Path) {
