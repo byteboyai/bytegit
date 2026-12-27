@@ -1,6 +1,6 @@
 [package]
 name = "bytegit"
-version = "0.11.1"
+version = "0.11.2"
 edition = "2024"
 license = "MIT"
 description = "ByteBoy 系产品共用的本地 Git 底层库"
