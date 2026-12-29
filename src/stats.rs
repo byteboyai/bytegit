@@ -41,16 +41,25 @@ impl Repo {
     }
 
     /// 从 HEAD 可达的提交按**提交时间**(committer time)的 UTC 日分桶计数:
-    /// 日索引 = `提交时间秒 / 86_400`(整数除法,与迁移前 `usage` 同口径)。只含"有提交的那些天"。任何一个提交读取失败整体报错;
-    /// HEAD 未诞生返回 `GitErrorKind::NoCommits`。
+    /// 日索引 = `提交时间秒 / 86_400`(整数除法,与迁移前 `usage` 同口径)。
+    /// 要按别的时区分桶用 [`Repo::commit_count_by_day_with`]。
     pub fn commit_count_by_day(&self) -> Result<BTreeMap<i64, u64>, GitError> {
+        self.commit_count_by_day_with(|secs| secs / SECS_PER_DAY)
+    }
+
+    /// 同 [`Repo::commit_count_by_day`],但"哪一天"由调用方决定:`day_of` 收提交时间
+    /// (Unix 秒),返回日索引。时区是呈现语义,本库不读本机时区。
+    /// 只含"有提交的那些天"。任何一个提交读取失败整体报错;
+    /// HEAD 未诞生返回 `GitErrorKind::NoCommits`。
+    pub fn commit_count_by_day_with(
+        &self,
+        day_of: impl Fn(i64) -> i64,
+    ) -> Result<BTreeMap<i64, u64>, GitError> {
         let repo = self.raw();
         let mut by_day: BTreeMap<i64, u64> = BTreeMap::new();
         for oid in self.head_walk(git2::Sort::NONE)? {
             let commit = repo.find_commit(oid?)?;
-            *by_day
-                .entry(commit.time().seconds() / SECS_PER_DAY)
-                .or_insert(0) += 1;
+            *by_day.entry(day_of(commit.time().seconds())).or_insert(0) += 1;
         }
         Ok(by_day)
     }
@@ -200,6 +209,19 @@ mod tests {
         t.commit_file_at("a.txt", "3", "d1", DAY_20000 + SECS_PER_DAY);
         let by_day = t.open().commit_count_by_day().unwrap();
         assert_eq!(by_day, BTreeMap::from([(20_000, 2), (20_001, 1)]));
+    }
+
+    #[test]
+    fn commit_count_by_day_with_buckets_by_the_callers_day() {
+        let t = TempRepo::new();
+        t.commit_file_at("a.txt", "1", "late on d0", DAY_20000 + SECS_PER_DAY - 1);
+        t.commit_file_at("a.txt", "2", "early on d1", DAY_20000 + SECS_PER_DAY);
+        // 东八区:两次提交都落在本地的第二天。
+        let by_day = t
+            .open()
+            .commit_count_by_day_with(|secs| (secs + 8 * 3_600).div_euclid(SECS_PER_DAY))
+            .unwrap();
+        assert_eq!(by_day, BTreeMap::from([(20_001, 2)]));
     }
 
     #[test]
