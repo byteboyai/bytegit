@@ -5,7 +5,7 @@
 //! `init` 用 `git2`。初始分支与命令行一致地遵循 `init.defaultBranch`(libgit2 自己会读全局
 //! 配置,没配置为 `master`);与命令行的差异只有示例 hook 文件等无关紧要的内容。
 //!
-//! `clone`、`checkout_branch` **仍调用 `git` 可执行文件**,调用方看不到命令行细节:
+//! `clone`、`checkout_branch`、`restore_to_head` **调用 `git` 可执行文件**,调用方看不到命令行细节:
 //!
 //! - libgit2 在本构建里没有 https/ssh 传输(`git2` 不开 `https`/`ssh` feature,避免引入
 //!   OpenSSL/libssh2),网络 URL 直接报 `unsupported URL protocol`;即使开了,也读不到
@@ -94,6 +94,39 @@ impl Repo {
             "git",
             Some(self.root()),
             &[OsStr::new("checkout"), OsStr::new(name), OsStr::new("--")],
+        )
+    }
+
+    /// 把 `path`(相对仓库根)的暂存区与工作区一起还原成 HEAD 里的内容
+    /// (`git restore --source=HEAD --staged --worktree`),丢弃的改动无法找回。其他文件不动。
+    ///
+    /// `path` 在 HEAD 里必须是一个文件,否则返回错误且什么都不改——对 HEAD 里没有的路径,
+    /// 这条命令会直接删文件;对目录会还原整个目录。
+    ///
+    /// 与 `checkout_branch` 一样用 `git` 可执行文件,保证外部过滤器(Git LFS 等)生效。
+    pub fn restore_to_head(&self, path: &Path) -> Result<(), GitError> {
+        let in_head = match self.head()?.commit {
+            Some(head) => self.file_bytes_at(head, path)?.is_some(),
+            None => false,
+        };
+        if !in_head {
+            return Err(GitError::new(
+                GitErrorKind::Backend,
+                format!("HEAD 里没有这个文件,无法还原: {}", path.display()),
+            ));
+        }
+        run_git(
+            "git",
+            Some(self.root()),
+            &[
+                OsStr::new("--literal-pathspecs"),
+                OsStr::new("restore"),
+                OsStr::new("--source=HEAD"),
+                OsStr::new("--staged"),
+                OsStr::new("--worktree"),
+                OsStr::new("--"),
+                path.as_os_str(),
+            ],
         )
     }
 }
@@ -439,6 +472,76 @@ mod tests {
 
     fn head_branch(t: &TempRepo) -> Option<String> {
         t.open().head().unwrap().branch
+    }
+
+    // ---- restore_to_head ----
+
+    fn statuses(t: &TempRepo) -> Vec<String> {
+        t.open()
+            .status(crate::StatusOptions::default())
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn restore_to_head_drops_both_staged_and_unstaged_changes_of_that_file_only() {
+        let t = TempRepo::new();
+        t.commit_file("sub/a.txt", "a1\n", "a");
+        t.commit_file("b.txt", "b1\n", "b");
+        t.write_untracked("sub/a.txt", "staged\n")
+            .stage("sub/a.txt");
+        t.write_untracked("sub/a.txt", "unstaged\n");
+        t.write_untracked("b.txt", "b2\n").stage("b.txt");
+
+        t.open().restore_to_head(Path::new("sub/a.txt")).unwrap();
+
+        assert_eq!(read(&t, "sub/a.txt"), "a1\n");
+        assert_eq!(read(&t, "b.txt"), "b2\n");
+        assert_eq!(statuses(&t), ["b.txt"]);
+    }
+
+    #[test]
+    fn restore_to_head_brings_back_a_staged_deletion() {
+        let t = TempRepo::new();
+        t.commit_file("a.txt", "a1\n", "a");
+        t.stage_remove("a.txt");
+
+        t.open().restore_to_head(Path::new("a.txt")).unwrap();
+
+        assert_eq!(read(&t, "a.txt"), "a1\n");
+        assert!(statuses(&t).is_empty());
+    }
+
+    /// `git restore --source=HEAD` 对 HEAD 里没有的路径会直接删文件,必须先挡住。
+    #[test]
+    fn restore_to_head_refuses_paths_that_are_not_a_file_in_head() {
+        let t = TempRepo::new();
+        t.commit_file("sub/a.txt", "a1\n", "a");
+        t.write_untracked("new.txt", "n\n").stage("new.txt");
+        t.write_untracked("sub/a.txt", "a2\n");
+        let repo = t.open();
+
+        for path in ["new.txt", "sub", "missing.txt", ""] {
+            assert!(repo.restore_to_head(Path::new(path)).is_err(), "{path}");
+        }
+        assert_eq!(read(&t, "new.txt"), "n\n");
+        assert_eq!(read(&t, "sub/a.txt"), "a2\n");
+    }
+
+    #[test]
+    fn restore_to_head_treats_the_path_literally() {
+        let t = TempRepo::new();
+        t.commit_file("[ab].txt", "1\n", "brackets");
+        t.commit_file("a.txt", "1\n", "a");
+        t.write_untracked("[ab].txt", "2\n");
+        t.write_untracked("a.txt", "2\n");
+
+        t.open().restore_to_head(Path::new("[ab].txt")).unwrap();
+
+        assert_eq!(read(&t, "[ab].txt"), "1\n");
+        assert_eq!(read(&t, "a.txt"), "2\n");
     }
 
     // ---- init ----
